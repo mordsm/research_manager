@@ -50,6 +50,17 @@ class SupervisorDecision(StrEnum):
 class ResearchMode(StrEnum):
     EVIDENCE_REVIEW = "EVIDENCE_REVIEW"
     IDEA_EXPLORATION = "IDEA_EXPLORATION"
+    MARKET_RESEARCH = "MARKET_RESEARCH"
+
+
+class BranchStatus(StrEnum):
+    PROPOSED = "PROPOSED"
+    ACTIVE = "ACTIVE"
+    SHALLOW = "SHALLOW"
+    DEEP = "DEEP"
+    PAUSED = "PAUSED"
+    COMPLETED = "COMPLETED"
+    REJECTED = "REJECTED"
 
 
 class Hypothesis(BaseModel):
@@ -79,7 +90,26 @@ class ResearchPlan(BaseModel):
     exclusion_criteria: list[str] = Field(default_factory=list)
     evidence_quality_criteria: list[str] = Field(default_factory=list)
     branch_candidates: list[str] = Field(default_factory=list)
-    stop_policy: dict[str, Any] = Field(default_factory=lambda: {"max_iterations": 2})
+    stop_policy: dict[str, Any] = Field(default_factory=lambda: {"max_iterations": 3})
+
+
+class ResearchBranch(BaseModel):
+    branch_id: str = Field(default_factory=lambda: new_id("branch"))
+    title: str
+    description: str = "UNKNOWN"
+    origin: str = "planner"
+    parent_branch_id: str | None = None
+    hypothesis_ids: list[str] = Field(default_factory=list)
+    priority_score: int = Field(default=0, ge=0, le=100)
+    expected_information_gain: str = "UNKNOWN"
+    estimated_cost: str = "UNKNOWN"
+    evidence_availability: str = "UNKNOWN"
+    status: BranchStatus = BranchStatus.PROPOSED
+    sources_checked: list[str] = Field(default_factory=list)
+    findings: list[str] = Field(default_factory=list)
+    open_questions: list[str] = Field(default_factory=list)
+    promotion_reason: str = "UNKNOWN"
+    stop_reason: str | None = None
 
 
 class StudyRecord(BaseModel):
@@ -136,11 +166,57 @@ class EvidenceClaim(BaseModel):
     review_status: str = "UNREVIEWED"
 
 
+class SearchCoverageRecord(BaseModel):
+    coverage_id: str = Field(default_factory=lambda: new_id("coverage"))
+    source: str
+    query: str
+    search_date: datetime = Field(default_factory=now_utc)
+    result_count: int = 0
+    filters: dict[str, Any] = Field(default_factory=dict)
+    pagination_or_depth: str = "UNKNOWN"
+    relevant_result_ids: list[str] = Field(default_factory=list)
+    reason_query_modified: str = "UNKNOWN"
+    unavailable_databases: list[str] = Field(default_factory=list)
+    paywalled_documents: list[str] = Field(default_factory=list)
+    abstract_only_documents: list[str] = Field(default_factory=list)
+    missing_supplements: list[str] = Field(default_factory=list)
+    unavailable_datasets: list[str] = Field(default_factory=list)
+
+
+class CriticReview(BaseModel):
+    review_id: str = Field(default_factory=lambda: new_id("critic"))
+    critical_issues: list[str] = Field(default_factory=list)
+    counter_evidence: list[str] = Field(default_factory=list)
+    alternative_explanations: list[str] = Field(default_factory=list)
+    bias_risks: list[str] = Field(default_factory=list)
+    confidence_reduction: int = Field(default=0, ge=0, le=100)
+    recommended_followup: list[str] = Field(default_factory=list)
+
+
+class EvidenceSynthesis(BaseModel):
+    synthesis_id: str = Field(default_factory=lambda: new_id("synthesis"))
+    agreement_map: list[str] = Field(default_factory=list)
+    contradiction_map: list[str] = Field(default_factory=list)
+    evidence_hierarchy: list[str] = Field(default_factory=list)
+    direct_evidence_summary: str = "UNKNOWN"
+    indirect_evidence_summary: str = "UNKNOWN"
+    hypothesis_map: list[str] = Field(default_factory=list)
+    uncertainty_map: list[str] = Field(default_factory=list)
+    unresolved_questions: list[str] = Field(default_factory=list)
+    confidence_estimate: int = Field(default=0, ge=0, le=100)
+    research_gaps: list[str] = Field(default_factory=list)
+
+
 class ResearchState(BaseModel):
     research_id: str = Field(default_factory=lambda: new_id("research"))
     original_user_request: str
     live_search: bool = False
     mode: ResearchMode = ResearchMode.EVIDENCE_REVIEW
+    show_search_sources: bool = False
+    show_complementary_domains: bool = False
+    show_limitations: bool = False
+    show_references: bool = False
+    show_technical_details: bool = False
     explored_idea: str | None = None
     mechanism_map: list[str] = Field(default_factory=list)
     bridge_inferences: list[dict[str, Any]] = Field(default_factory=list)
@@ -149,24 +225,33 @@ class ResearchState(BaseModel):
     research_plan: ResearchPlan | None = None
     active_hypotheses: list[Hypothesis] = Field(default_factory=list)
     rejected_hypotheses: list[Hypothesis] = Field(default_factory=list)
-    candidate_branches: list[str] = Field(default_factory=list)
-    active_branches: list[str] = Field(default_factory=list)
-    completed_branches: list[str] = Field(default_factory=list)
-    unexplored_branches: list[str] = Field(default_factory=list)
+    candidate_branches: list[ResearchBranch] = Field(default_factory=list)
+    active_branches: list[ResearchBranch] = Field(default_factory=list)
+    completed_branches: list[ResearchBranch] = Field(default_factory=list)
+    unexplored_branches: list[ResearchBranch] = Field(default_factory=list)
     discovered_sources: list[dict[str, Any]] = Field(default_factory=list)
+    search_coverage: list[SearchCoverageRecord] = Field(default_factory=list)
     screened_sources: list[str] = Field(default_factory=list)
     included_studies: list[StudyRecord] = Field(default_factory=list)
     excluded_studies: list[dict[str, str]] = Field(default_factory=list)
     inaccessible_sources: list[dict[str, str]] = Field(default_factory=list)
     claims: list[EvidenceClaim] = Field(default_factory=list)
     contradictions: list[str] = Field(default_factory=list)
+    critic_reviews: list[CriticReview] = Field(default_factory=list)
+    syntheses: list[EvidenceSynthesis] = Field(default_factory=list)
     current_conclusion: str | None = None
     current_confidence: float = 0.0
     unknowns: list[str] = Field(default_factory=list)
     assumptions: list[str] = Field(default_factory=list)
     iteration_count: int = 0
+    required_advances_before_tests: int = 3
+    test_focus_policy: str = "Generate tests only after 3 advances and only for the most connected issues."
+    advance_log: list[str] = Field(default_factory=list)
     search_budget_used: float = 0.0
     stopping_reason: str | None = None
+    stopping_evidence: list[str] = Field(default_factory=list)
+    remaining_uncertainty: list[str] = Field(default_factory=list)
+    recommended_future_work: list[str] = Field(default_factory=list)
     specialist_agent_proposals: list[dict[str, Any]] = Field(default_factory=list)
     supervisor_decision: SupervisorDecision | None = None
     final_report: str | None = None
@@ -178,6 +263,11 @@ class ResearchCreateRequest(BaseModel):
     question: str
     live_search: bool = True
     mode: ResearchMode = ResearchMode.EVIDENCE_REVIEW
+    show_search_sources: bool = False
+    show_complementary_domains: bool = False
+    show_limitations: bool = False
+    show_references: bool = False
+    show_technical_details: bool = False
 
 
 

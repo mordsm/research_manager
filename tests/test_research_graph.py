@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from app.schemas.research import ResearchState, SupervisorDecision
+from app.schemas.research import BranchStatus, ResearchState, SupervisorDecision
 from app.workflows.research_graph import run_research_graph
 
 
@@ -22,9 +22,12 @@ def test_supervisor_stops_after_configured_iterations():
 
     result = run_research_graph(state)
 
-    assert result.iteration_count == 2
+    assert result.iteration_count == 3
     assert result.supervisor_decision == SupervisorDecision.STOP
     assert result.stopping_reason == "RESOURCE_LIMIT"
+    assert result.required_advances_before_tests == 3
+    assert len(result.advance_log) == 3
+    assert all(item.startswith("Advance ") for item in result.advance_log)
 
 
 def test_claim_evidence_traceability():
@@ -37,6 +40,35 @@ def test_claim_evidence_traceability():
     assert claim.traceability["source_ids"]
     assert set(claim.traceability["source_ids"]).issubset(study_source_ids)
     assert claim.supporting_studies or claim.contradicting_studies
+
+
+def test_search_coverage_records_query_counts_and_result_ids():
+    state = ResearchState(original_user_request="Can X cause Y?")
+
+    result = run_research_graph(state)
+
+    assert result.search_coverage
+    coverage = result.search_coverage[0]
+    assert coverage.query == "Can X cause Y?"
+    assert coverage.result_count > 0
+    assert coverage.relevant_result_ids
+    assert coverage.pagination_or_depth != "UNKNOWN"
+
+
+def test_technical_report_includes_search_coverage():
+    state = ResearchState(original_user_request="Can X cause Y?", show_technical_details=True)
+
+    result = run_research_graph(state)
+
+    assert result.final_report is not None
+    assert "## Advance Tracking" in result.final_report
+    assert "Advances completed: 3" in result.final_report
+    assert "Advances required before tests: 3" in result.final_report
+    assert "## Search Coverage" in result.final_report
+    assert "query: Can X cause Y?" in result.final_report
+    assert "## Branch Decisions" in result.final_report
+    assert "## Critic Review" in result.final_report
+    assert "## Evidence Synthesis" in result.final_report
 
 
 
@@ -53,8 +85,28 @@ def test_medical_research_sources_and_complementary_domains_are_planned():
     assert "yoga and breathwork" in result.research_plan.search_domains
 
 
-def test_medical_research_report_names_sources_and_safety_boundary():
+def test_medical_research_report_hides_optional_sections_by_default():
     state = ResearchState(original_user_request="What alternative treatments may help insomnia?")
+
+    result = run_research_graph(state)
+
+    assert result.final_report is not None
+    assert "## Simple Answer" in result.final_report
+    assert "## What The Sources Say" in result.final_report
+    assert "## Search Sources" not in result.final_report
+    assert "## Complementary Medicine Domains" not in result.final_report
+    assert "## Limitations" not in result.final_report
+    assert "## References" not in result.final_report
+
+
+def test_medical_research_report_includes_requested_optional_sections():
+    state = ResearchState(
+        original_user_request="What alternative treatments may help insomnia?",
+        show_search_sources=True,
+        show_complementary_domains=True,
+        show_limitations=True,
+        show_references=True,
+    )
 
     result = run_research_graph(state)
 
@@ -64,6 +116,7 @@ def test_medical_research_report_names_sources_and_safety_boundary():
     assert "NCCIH" in result.final_report
     assert "yoga and breathwork" in result.final_report
     assert "not diagnosis or treatment advice" in result.final_report
+    assert "## References" in result.final_report
 
 
 
@@ -83,8 +136,72 @@ def test_idea_exploration_mode_creates_bridge_inference_and_falsification_tests(
     assert result.mechanism_map
     assert result.bridge_inferences
     assert result.falsification_tests
+    assert len(result.falsification_tests) <= 3
     assert result.final_report is not None
     assert "## Idea Exploration" in result.final_report
     assert "## Bridge Inferences" in result.final_report
     assert "## Falsification Tests" in result.final_report
 
+
+def test_cancer_inflammation_answer_does_not_use_sjogren_template():
+    state = ResearchState(original_user_request="Stopping inflammation as a way to fight cancer")
+
+    result = run_research_graph(state)
+
+    assert result.final_report is not None
+    assert "general cure for cancer" in result.final_report
+    assert "Sjogren" not in result.final_report
+
+
+def test_sjogren_inflammation_question_answers_inflammation_control():
+    state = ResearchState(original_user_request="Will stopping inflammation help with Sjogren syndrome?")
+
+    result = run_research_graph(state)
+
+    assert result.final_report is not None
+    assert "About stopping inflammation" in result.final_report
+    assert "not the same as curing Sjogren" in result.final_report
+
+
+def test_market_research_mode_uses_market_sources_and_report_language():
+    from app.schemas.research import ResearchMode
+
+    state = ResearchState(
+        original_user_request="What evidence and market research should shape Mental Trainer commercial readiness?",
+        mode=ResearchMode.MARKET_RESEARCH,
+        show_technical_details=True,
+    )
+
+    result = run_research_graph(state)
+
+    assert result.research_plan is not None
+    assert "customer discovery" in result.research_plan.search_domains
+    assert "competitor and pricing scan" in result.research_plan.search_domains
+    assert "beta readiness" in result.research_plan.search_domains
+    assert result.final_report is not None
+    assert "Mental Trainer commercial readiness" in result.final_report
+    assert "beta-readiness test" in result.final_report
+    assert "Pricing should stay provisional" in result.final_report
+    assert "inflammation can be helpful or harmful" not in result.final_report
+    assert "PubMed abstracts" not in result.final_report
+    assert all(study.source_id.startswith("market_mock_") for study in result.included_studies)
+
+
+def test_branch_critic_synthesis_and_stopping_metadata_are_recorded():
+    state = ResearchState(original_user_request="Can X cause Y?", show_technical_details=True)
+
+    result = run_research_graph(state)
+
+    assert result.candidate_branches
+    assert result.completed_branches
+    assert all(branch.status == BranchStatus.COMPLETED for branch in result.completed_branches)
+    assert result.unexplored_branches
+    assert result.critic_reviews
+    assert result.critic_reviews[-1].critical_issues
+    assert result.syntheses
+    assert result.syntheses[-1].direct_evidence_summary != "UNKNOWN"
+    assert result.stopping_evidence
+    assert result.remaining_uncertainty
+    assert result.recommended_future_work
+    assert len(result.recommended_future_work) <= 3
+    assert all("targeted tests" in item for item in result.recommended_future_work)
