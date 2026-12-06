@@ -5,9 +5,32 @@ from typing import Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.config import get_settings
-from app.live_search import live_medical_search
+from app.domain.autoimmune_course import (
+    ALTERNATIVE_EXPLANATIONS,
+    BRANCHES,
+    COCHRANE_QUERY,
+    COCHRANE_SEARCH_URL,
+    EXCLUSION_CRITERIA,
+    HYPOTHESES,
+    INCLUSION_CRITERIA,
+    PRIMARY_QUESTION,
+    QUALITY_CRITERIA,
+    SEARCH_DOMAINS,
+    SECONDARY_QUESTIONS,
+    annotate_autoimmune_course_source,
+    autoimmune_findings_table,
+    autoimmune_hypothesis_lines,
+    autoimmune_open_questions,
+    autoimmune_search_log,
+    autoimmune_short_answer,
+    course_queries_for_iteration,
+    question_requests_autoimmune_course,
+    uses_autoimmune_course_profile,
+    verified_course_studies,
+)
+from app.live_search import live_medical_search, search_autoimmune_course
 from app.medical_sources import COMPLEMENTARY_MEDICINE_DOMAINS, source_focus_lines, source_names
-from app.mock_search import mocked_market_search, mocked_search
+from app.mock_search import mocked_autoimmune_course_search, mocked_market_search, mocked_search
 from app.schemas.research import (
     ClaimType,
     BranchStatus,
@@ -18,6 +41,7 @@ from app.schemas.research import (
     Hypothesis,
     HypothesisStatus,
     ResearchBranch,
+    ResearchEvent,
     ResearchMode,
     ResearchPlan,
     SearchCoverageRecord,
@@ -40,6 +64,31 @@ def _load(graph_state: GraphState) -> ResearchState:
 
 def _dump(state: ResearchState) -> GraphState:
     return {"research": state.model_dump(mode="json")}
+
+
+def log_event(
+    state: ResearchState,
+    agent: str,
+    action: str,
+    input_summary: str,
+    output_summary: str,
+    tool_used: str = "NONE",
+    cost: float = 0.0,
+    confidence_change: str = "UNKNOWN",
+    branch_id: str | None = None,
+) -> None:
+    state.event_log.append(
+        ResearchEvent(
+            agent=agent,
+            action=action,
+            input_summary=input_summary,
+            output_summary=output_summary,
+            tool_used=tool_used,
+            cost=cost,
+            confidence_change=confidence_change,
+            branch_id=branch_id,
+        )
+    )
 
 
 def make_branches(titles: list[str], hypothesis_ids: list[str], active_count: int = 3) -> tuple[list[ResearchBranch], list[ResearchBranch], list[ResearchBranch]]:
@@ -77,12 +126,82 @@ def most_connected_issue_titles(state: ResearchState, limit: int = 3) -> list[st
     return [hypothesis.statement for hypothesis in state.active_hypotheses[:limit]]
 
 
+def plan_autoimmune_course(state: ResearchState) -> GraphState:
+    state.mode = ResearchMode.AUTOIMMUNE_COURSE
+    state.primary_question = PRIMARY_QUESTION
+    hypotheses = [
+        Hypothesis(
+            hypothesis_id=f"H{index}",
+            statement=statement,
+            origin="autoimmune_course_profile",
+            assumptions=["A symptom change, a laboratory change, or a short-term activity change is not a durable change in disease course."],
+            unknowns=["Full text, funding, negative studies, and retraction status are not established until they are checked."],
+            falsification_conditions=[
+                "A well-conducted human study shows no durable course change.",
+                "The apparent change is explained by natural fluctuation, a concomitant drug, another lifestyle change, or group differences.",
+            ],
+            proposed_test="Search PubMed first, then Europe PMC, ClinicalTrials.gov, and a recorded Cochrane query. Keep each intervention form separate.",
+            proposed_experiment="A controlled human study in Sjögren's disease with ESSDAI, ESSPRI, gland function, follow-up long enough to judge course, and a pre-registered analysis.",
+            confidence=0,
+            status=HypothesisStatus.UNTESTED,
+        )
+        for index, statement in enumerate(HYPOTHESES, start=1)
+    ]
+    user_request = state.original_user_request.strip()
+    if user_request and user_request != PRIMARY_QUESTION and not question_requests_autoimmune_course(user_request):
+        hypotheses.append(
+            Hypothesis(
+                hypothesis_id=f"H{len(hypotheses) + 1}",
+                statement=f"User hypothesis to test in the literature: {user_request}",
+                origin="user",
+                assumptions=["The user hypothesis has no privileged status over competing explanations."],
+                unknowns=["The literature may not contain a direct test."],
+                falsification_conditions=["Direct contradictory human evidence outweighs the supporting evidence."],
+                proposed_test="Reformulate the hypothesis as a literature question and search for supporting and contradicting human studies.",
+                confidence=0,
+                status=HypothesisStatus.UNTESTED,
+            )
+        )
+    state.research_plan = ResearchPlan(
+        primary_question=PRIMARY_QUESTION,
+        secondary_questions=SECONDARY_QUESTIONS,
+        hypotheses=hypotheses,
+        search_domains=SEARCH_DOMAINS,
+        inclusion_criteria=INCLUSION_CRITERIA,
+        exclusion_criteria=EXCLUSION_CRITERIA,
+        evidence_quality_criteria=QUALITY_CRITERIA,
+        branch_candidates=[title for title, _description in BRANCHES],
+        stop_policy={"max_iterations": get_settings().max_iterations},
+    )
+    state.active_hypotheses = hypotheses
+    branches, active, unexplored = make_branches(
+        [title for title, _description in BRANCHES],
+        [item.hypothesis_id for item in hypotheses],
+    )
+    for branch, (_title, description) in zip(branches, BRANCHES, strict=True):
+        branch.description = description
+    state.candidate_branches = branches
+    state.active_branches = active
+    state.unexplored_branches = unexplored
+    log_event(
+        state,
+        "Research Planner",
+        "PLAN_RESEARCH",
+        state.original_user_request,
+        f"Created the autoimmune course profile with {len(branches)} branches. Fasting types and vagus modalities stay separate.",
+    )
+    return _dump(state)
+
+
 def planner(graph_state: GraphState) -> GraphState:
     state = _load(graph_state)
     if state.research_plan:
         return _dump(state)
 
     primary_question = state.original_user_request.strip()
+    if state.mode == ResearchMode.AUTOIMMUNE_COURSE or question_requests_autoimmune_course(primary_question):
+        return plan_autoimmune_course(state)
+
     if state.mode == ResearchMode.MARKET_RESEARCH:
         state.primary_question = primary_question
         hypothesis = Hypothesis(
@@ -136,6 +255,13 @@ def planner(graph_state: GraphState) -> GraphState:
         state.candidate_branches = branches
         state.active_branches = active
         state.unexplored_branches = unexplored
+        log_event(
+            state,
+            "Research Planner",
+            "PLAN_RESEARCH",
+            primary_question,
+            f"Created market research plan with {len(state.research_plan.search_domains)} search domains and {len(branches)} branch candidates.",
+        )
         return _dump(state)
 
     hypothesis = Hypothesis(
@@ -185,6 +311,13 @@ def planner(graph_state: GraphState) -> GraphState:
     state.candidate_branches = branches
     state.active_branches = active
     state.unexplored_branches = unexplored
+    log_event(
+        state,
+        "Research Planner",
+        "PLAN_RESEARCH",
+        primary_question,
+        f"Created plan with {len(state.research_plan.search_domains)} search domains and {len(branches)} branch candidates.",
+    )
     return _dump(state)
 
 
@@ -193,13 +326,31 @@ def executor(graph_state: GraphState) -> GraphState:
     next_iteration = state.iteration_count + 1
     results = []
     unavailable_databases: list[str] = []
-    if state.live_search:
+    executed_queries = [state.primary_question]
+    reason_query_modified = "Live search may expand disease, cause, trigger, inflammation, and registry terms." if state.live_search else "Mock search uses the original normalized question."
+    profile = uses_autoimmune_course_profile(state.mode, state.original_user_request)
+    if profile and state.live_search:
+        executed_queries = course_queries_for_iteration(next_iteration)
+        try:
+            results, executed_queries, errors = search_autoimmune_course(executed_queries)
+            for error in errors:
+                state.inaccessible_sources.append({"source_id": "autoimmune_course_search", "reason": error})
+        except Exception as exc:
+            state.inaccessible_sources.append({"source_id": "autoimmune_course_search", "reason": str(exc)})
+            unavailable_databases = ["PubMed", "Europe PMC", "ClinicalTrials.gov"]
+        reason_query_modified = "Fasting types and vagus modalities are searched as separate queries. This cycle ran one slice of the planned query list."
+    elif state.live_search:
         try:
             results = live_medical_search(state.primary_question)
         except Exception as exc:
             state.inaccessible_sources.append({"source_id": "live_medical_search", "reason": str(exc)})
             unavailable_databases = ["PubMed", "ClinicalTrials.gov"]
-    if not results and not state.live_search and state.mode == ResearchMode.MARKET_RESEARCH:
+    if profile and not state.live_search:
+        results = mocked_autoimmune_course_search(state.primary_question, next_iteration)
+        unavailable_databases = ["Europe PMC", "Cochrane Library"]
+        reason_query_modified = "Live search is off, so this cycle used workflow fixtures. Europe PMC and Cochrane Library were not queried."
+        executed_queries = course_queries_for_iteration(next_iteration)
+    elif not results and not state.live_search and state.mode == ResearchMode.MARKET_RESEARCH:
         results = mocked_market_search(state.primary_question, next_iteration)
     elif not results and not state.live_search:
         results = mocked_search(state.primary_question, next_iteration)
@@ -215,27 +366,49 @@ def executor(graph_state: GraphState) -> GraphState:
     state.search_coverage.append(
         SearchCoverageRecord(
             source=", ".join(databases),
-            query=state.primary_question,
+            query=" || ".join(executed_queries),
             result_count=len(results),
             filters={
                 "mode": state.mode,
                 "live_search": state.live_search,
                 "iteration": next_iteration,
                 "phase": "Phase 1 first-pass retrieval",
+                "executed_queries": executed_queries,
             },
-            pagination_or_depth="max 10 live records across query variants" if state.live_search else "3 deterministic mock records per executor cycle",
+            pagination_or_depth="2 records per query; Europe PMC on the first query of the slice" if profile and state.live_search else "max 10 live records across query variants" if state.live_search else "2 workflow fixtures per executor cycle" if profile else "3 deterministic mock records per executor cycle",
             relevant_result_ids=[result["source_id"] for result in results],
-            reason_query_modified="Live search may expand disease, cause, trigger, inflammation, and registry terms." if state.live_search else "Mock search uses the original normalized question.",
+            reason_query_modified=reason_query_modified,
             unavailable_databases=unavailable_databases,
-            abstract_only_documents=[result["source_id"] for result in results if result.get("database") == "PubMed"],
+            abstract_only_documents=[result["source_id"] for result in results if result.get("database") in {"PubMed", "Europe PMC"} and not result.get("fulltext_available")],
         )
     )
+    if profile and not any(record.source == "Cochrane Library" for record in state.search_coverage):
+        state.search_coverage.append(
+            SearchCoverageRecord(
+                source="Cochrane Library",
+                query=COCHRANE_QUERY,
+                result_count=0,
+                filters={"search_url": COCHRANE_SEARCH_URL},
+                pagination_or_depth="not executed",
+                reason_query_modified="No open Cochrane search API is configured, so this source was not searched.",
+                unavailable_databases=["Cochrane Library"],
+            )
+        )
     state.advance_log.append(
         f"Advance {next_iteration}: searched {', '.join(databases)} and retrieved {len(results)} candidate records."
     )
     for branch in state.active_branches:
         branch.sources_checked.extend(result["source_id"] for result in results if result["source_id"] not in branch.sources_checked)
     state.search_budget_used += 1.0
+    log_event(
+        state,
+        "Research Executor",
+        "EXECUTE_SEARCH",
+        state.primary_question,
+        f"Retrieved {len(results)} records from {', '.join(databases)}.",
+        tool_used="live_medical_search" if state.live_search else "mock_source_adapters",
+        cost=1.0,
+    )
     return _dump(state)
 
 
@@ -246,6 +419,19 @@ def evidence_analyst(graph_state: GraphState) -> GraphState:
         if source["source_id"] in included_source_ids:
             continue
         is_mock = source["source_id"].startswith(MOCK_SOURCE_PREFIXES)
+        if uses_autoimmune_course_profile(state.mode, state.original_user_request):
+            annotated = annotate_autoimmune_course_source(source)
+            state.included_studies.append(
+                StudyRecord(
+                    source_id=source["source_id"],
+                    citation=source["citation"],
+                    authors=source.get("authors", []),
+                    year=source.get("year", "UNKNOWN"),
+                    journal=source.get("journal", "UNKNOWN"),
+                    **annotated,
+                )
+            )
+            continue
         state.included_studies.append(
             StudyRecord(
                 source_id=source["source_id"],
@@ -262,6 +448,14 @@ def evidence_analyst(graph_state: GraphState) -> GraphState:
                 citation_verified=not is_mock,
             )
         )
+    log_event(
+        state,
+        "Evidence Analyst",
+        "ANALYZE_EVIDENCE",
+        f"{len(state.discovered_sources)} discovered sources.",
+        f"{len(state.included_studies)} included study records available.",
+        confidence_change="Evidence classified by directness and source traceability.",
+    )
     return _dump(state)
 
 
@@ -281,15 +475,29 @@ def critic(graph_state: GraphState) -> GraphState:
         bias_risks.append("Mock adapters can create an artificial sense of source coverage.")
     if "Phase 1 is a first-pass synthesis, not a full systematic review." not in state.unknowns:
         state.unknowns.append("Phase 1 is a first-pass synthesis, not a full systematic review.")
+    if uses_autoimmune_course_profile(state.mode, state.original_user_request):
+        alternative_explanations = ALTERNATIVE_EXPLANATIONS
+        critical_issues.append("A change in symptoms, a laboratory marker, gland function, or a short-term activity score is not evidence that the disease course changed.")
+        critical_issues.append("An isolated substance, one fasting type, or one vagus modality does not establish the same result for the others.")
+    else:
+        alternative_explanations = ["The same observations may be explained by confounding, population differences, incomplete source retrieval, or non-causal association."]
     state.critic_reviews.append(
         CriticReview(
             critical_issues=critical_issues or ["No direct contradiction was identified in the currently screened Phase 1 sources."],
             counter_evidence=state.contradictions.copy(),
-            alternative_explanations=["The same observations may be explained by confounding, population differences, incomplete source retrieval, or non-causal association."],
+            alternative_explanations=alternative_explanations,
             bias_risks=bias_risks,
             confidence_reduction=20 if critical_issues else 10,
             recommended_followup=recommended_followup,
         )
+    )
+    log_event(
+        state,
+        "Research Critic",
+        "CRITIQUE",
+        f"{len(state.claims)} current claims and {len(state.included_studies)} included studies.",
+        f"Recorded {len(state.critic_reviews[-1].critical_issues)} critical issues and {len(recommended_followup)} follow-up items.",
+        confidence_change=f"-{state.critic_reviews[-1].confidence_reduction}",
     )
     return _dump(state)
 
@@ -330,28 +538,52 @@ def synthesizer(graph_state: GraphState) -> GraphState:
     direct_count = sum(1 for study in state.included_studies if study.directness == "DIRECT")
     indirect_count = max(0, len(state.included_studies) - direct_count)
     has_mock_sources = any(source_id.startswith(MOCK_SOURCE_PREFIXES) for source_id in source_ids)
-    if state.mode == ResearchMode.MARKET_RESEARCH:
-        claim_prefix = "Market research profile"
+    profile = uses_autoimmune_course_profile(state.mode, state.original_user_request)
+    verified_course = verified_course_studies(state) if profile else []
+    if profile and verified_course:
+        claim_text = (
+            f"Verified records in this run label a durable course change in Sjögren's disease for: "
+            f"{', '.join(study.intervention for study in verified_course)}. Full text, funding, and retraction status are still unchecked."
+        )
+        claim_strength = EvidenceStrength.LOW
+        claim_confidence = 25
+    elif profile:
+        claim_text = (
+            "No verified human evidence in this run shows that a non-pharmacological intervention "
+            "meaningfully and durably changes the course of Sjögren's disease."
+        )
+        claim_strength = EvidenceStrength.INSUFFICIENT
+        claim_confidence = 10 if source_ids else 0
+    elif state.mode == ResearchMode.MARKET_RESEARCH:
+        claim_text = f"Market research profile provides a first-pass synthesis for: {state.primary_question}"
+        claim_strength = EvidenceStrength.LOW if source_ids else EvidenceStrength.INSUFFICIENT
+        claim_confidence = 30 if source_ids else 0
     elif state.mode == ResearchMode.IDEA_EXPLORATION:
-        claim_prefix = "Idea exploration"
+        claim_text = f"Idea exploration provides a first-pass synthesis for: {state.primary_question}"
+        claim_strength = EvidenceStrength.LOW if source_ids else EvidenceStrength.INSUFFICIENT
+        claim_confidence = 30 if source_ids else 0
     elif has_mock_sources:
-        claim_prefix = "Phase 1 medical-source mock evidence"
+        claim_text = f"Phase 1 medical-source mock evidence provides a first-pass synthesis for: {state.primary_question}"
+        claim_strength = EvidenceStrength.LOW if source_ids else EvidenceStrength.INSUFFICIENT
+        claim_confidence = 30 if source_ids else 0
     else:
-        claim_prefix = "Live medical-source evidence"
+        claim_text = f"Live medical-source evidence provides a first-pass synthesis for: {state.primary_question}"
+        claim_strength = EvidenceStrength.LOW if source_ids else EvidenceStrength.INSUFFICIENT
+        claim_confidence = 30 if source_ids else 0
 
     claim = EvidenceClaim(
         claim_id="C1",
-        text=f"{claim_prefix} provides a first-pass synthesis for: {state.primary_question}",
+        text=claim_text,
         claim_type=ClaimType.INFERENCE,
-        supporting_studies=[study.study_id for study in state.included_studies if study.directness == "DIRECT"],
-        contradicting_studies=[study.study_id for study in state.included_studies if study.directness != "DIRECT"],
-        direct_evidence_count=direct_count,
-        indirect_evidence_count=indirect_count,
-        evidence_strength=EvidenceStrength.LOW if source_ids else EvidenceStrength.INSUFFICIENT,
-        confidence_score=30 if source_ids else 0,
-        assumptions=["Executor uses mocked market-source adapters."] if state.mode == ResearchMode.MARKET_RESEARCH else ["Executor uses mocked medical-source adapters."] if has_mock_sources else ["Live source metadata and PubMed abstracts were retrieved; full evidence extraction is still limited."],
+        supporting_studies=[study.study_id for study in verified_course] if profile else [study.study_id for study in state.included_studies if study.directness == "DIRECT"],
+        contradicting_studies=[study.study_id for study in state.included_studies if study.study_id not in {item.study_id for item in verified_course}] if profile else [study.study_id for study in state.included_studies if study.directness != "DIRECT"],
+        direct_evidence_count=len(verified_course) if profile else direct_count,
+        indirect_evidence_count=max(0, len(state.included_studies) - len(verified_course)) if profile else indirect_count,
+        evidence_strength=claim_strength,
+        confidence_score=claim_confidence,
+        assumptions=["A symptom change, laboratory marker, or short-term activity change is not a durable disease-course change."] if profile else ["Executor uses mocked market-source adapters."] if state.mode == ResearchMode.MARKET_RESEARCH else ["Executor uses mocked medical-source adapters."] if has_mock_sources else ["Live source metadata and PubMed abstracts were retrieved; full evidence extraction is still limited."],
         unknowns=state.unknowns,
-        alternative_explanations=["The picture may change with deeper source screening and full-text review."],
+        alternative_explanations=ALTERNATIVE_EXPLANATIONS if profile else ["The picture may change with deeper source screening and full-text review."],
         traceability={"source_ids": source_ids},
         review_status="CRITIC_REVIEWED",
     )
@@ -372,7 +604,40 @@ def synthesizer(graph_state: GraphState) -> GraphState:
     )
     state.current_conclusion = claim.text
     state.current_confidence = float(claim.confidence_score)
+    log_event(
+        state,
+        "Evidence Synthesizer",
+        "SYNTHESIZE",
+        f"{direct_count} direct and {indirect_count} indirect records.",
+        f"Updated claim {claim.claim_id} with confidence score {claim.confidence_score}.",
+        confidence_change=f"{claim.confidence_score}",
+    )
     return _dump(state)
+
+
+def build_self_check(state: ResearchState) -> dict[str, str]:
+    strongest_support = "INSUFFICIENT"
+    strongest_against = "INSUFFICIENT"
+    if state.included_studies:
+        direct = [study for study in state.included_studies if study.directness == "DIRECT"]
+        indirect = [study for study in state.included_studies if study.directness != "DIRECT"]
+        strongest_support = f"{len(direct)} direct study records and {len(indirect)} indirect records are traceable to source IDs."
+        strongest_against = "; ".join(state.contradictions) or "No explicit counter-evidence found in Phase 1; negative-study search remains incomplete."
+    return {
+        "strongest_supporting_evidence": strongest_support,
+        "strongest_evidence_against": strongest_against,
+        "evidence_that_could_change_conclusion": "Full-text extraction, negative-study search, trial registry comparison, and retraction/correction checks.",
+        "important_sources_not_searched": "Any unavailable databases listed in search coverage, paywalled full texts, Cochrane full reviews, specialty journals beyond configured connectors, and citation networks.",
+        "inaccessible_sources": ", ".join(item.get("source_id", "UNKNOWN") for item in state.inaccessible_sources) or "None recorded.",
+        "negative_evidence_search": "Critic requested targeted negative-study and counter-evidence follow-up; Phase 1 does not claim exhaustive negative evidence capture.",
+        "causation_check": "Claims are labeled as inference unless direct evidence is available; registry and observational items are not treated as causal proof.",
+        "mechanistic_reasoning_check": "Mechanism and bridge inferences are separated from direct evidence.",
+        "population_generalization_check": "Population transferability remains an uncertainty unless extracted from full text.",
+        "single_study_dominance_check": "No final claim is allowed without traceability to all supporting and contradicting source IDs.",
+        "alternative_explanations": "; ".join({item for claim in state.claims for item in claim.alternative_explanations}) or "UNKNOWN",
+        "why_stopping_now": state.stopping_reason or "UNKNOWN",
+        "next_investigation": "; ".join(state.recommended_future_work) or "UNKNOWN",
+    }
 
 
 def supervisor(graph_state: GraphState) -> GraphState:
@@ -404,9 +669,25 @@ def supervisor(graph_state: GraphState) -> GraphState:
             if branch not in state.completed_branches:
                 state.completed_branches.append(branch)
         state.active_branches = []
+        state.self_check = build_self_check(state)
+        log_event(
+            state,
+            "Research Supervisor",
+            "STOP_RESEARCH",
+            f"Iteration {state.iteration_count} of {max_iterations}.",
+            f"Stopped with reason {state.stopping_reason}; {len(state.remaining_uncertainty)} uncertainty items remain.",
+            confidence_change="Confidence stabilized within Phase 1 resource limit.",
+        )
         state.final_report = generate_final_report(state)
     else:
         state.supervisor_decision = SupervisorDecision.CONTINUE
+        log_event(
+            state,
+            "Research Supervisor",
+            "CONTINUE_CURRENT_BRANCH",
+            f"Iteration {state.iteration_count} of {max_iterations}.",
+            "Continuing because resource limit has not been reached.",
+        )
     return _dump(state)
 
 
@@ -584,7 +865,14 @@ def short_conclusion_lines(state: ResearchState) -> list[str]:
 
 
 def generate_final_report(state: ResearchState) -> str:
-    sections = ["# Final Research Report", "## Research Question\n\n" + state.primary_question]
+    profile = uses_autoimmune_course_profile(state.mode, state.original_user_request)
+    sections = ["# Final Research Report"]
+    if profile:
+        sections.append("## Short Answer\n\n" + autoimmune_short_answer(state))
+        sections.append("## Findings\n\n" + autoimmune_findings_table(state))
+    sections.append("## Research Question\n\n" + state.primary_question)
+    if profile and state.original_user_request.strip() != state.primary_question.strip():
+        sections.append("## Original Request\n\n" + state.original_user_request.strip())
     if state.show_technical_details:
         sections.append("## Research Method\n\nPhase 1 LangGraph orchestration with live search when enabled. Mock sources are used only when live search is disabled. Workflow: planner -> executor -> evidence_analyst -> critic -> synthesizer -> supervisor.")
         advance_lines = [
@@ -610,22 +898,51 @@ def generate_final_report(state: ResearchState) -> str:
         bridge_lines = "\n".join(f"- {item.get('inference_id', 'BI')}: {item.get('text', '')} | confidence: {item.get('confidence', 'UNKNOWN')}" for item in state.bridge_inferences)
         falsification_lines = "\n".join(f"- {item}" for item in state.falsification_tests)
         sections.append("## Idea Exploration\n\n" + f"Explored idea: {state.explored_idea or state.primary_question}\n\n" + "## Mechanism Map\n\n" + f"{mechanism_lines or '- No mechanism map generated.'}\n\n" + "## Bridge Inferences\n\n" + f"{bridge_lines or '- No bridge inferences generated.'}\n\n" + "## Falsification Tests\n\n" + f"{falsification_lines or '- No falsification tests generated.'}")
-    sections.append("## Simple Answer\n\n" + "\n".join(short_conclusion_lines(state)))
+    if profile:
+        sections.append("## What Was Searched\n\n" + autoimmune_search_log(state))
+    else:
+        sections.append("## Simple Answer\n\n" + "\n".join(short_conclusion_lines(state)))
     sections.append("## What The Sources Say\n\n" + ("\n".join(source_insight_lines(state)) or "- No source notes available."))
+    direct_lines = "\n".join(
+        f"- {study.study_id}: {study.citation} ({study.source_id})"
+        for study in state.included_studies
+        if study.directness == "DIRECT"
+    )
+    indirect_lines = "\n".join(
+        f"- {study.study_id}: {study.citation} ({study.source_id}; directness: {study.directness})"
+        for study in state.included_studies
+        if study.directness != "DIRECT"
+    )
+    sections.append("## Direct Evidence\n\n" + (direct_lines or "- No direct evidence records were included in this run."))
+    sections.append("## Indirect Evidence\n\n" + (indirect_lines or "- No indirect evidence records were included in this run."))
+    claim_lines = "\n".join(
+        f"- {claim.claim_id}: {claim.text} | type: {claim.claim_type} | strength: {claim.evidence_strength} | confidence: {claim.confidence_score} | sources: {', '.join(claim.traceability.get('source_ids', []))}"
+        for claim in state.claims
+    )
+    sections.append("## Major Claims\n\n" + (claim_lines or "- No claims were ready for reporting."))
+    if state.contradictions:
+        sections.append("## Contradictory Evidence\n\n" + "\n".join(f"- {item}" for item in state.contradictions))
     if state.show_technical_details:
-        claim_lines = "\n".join(f"- {claim.claim_id}: {claim.text} | sources: {', '.join(claim.traceability.get('source_ids', []))}" for claim in state.claims)
-        sections.append("## Key Claims\n\n" + claim_lines)
         branch_lines = "\n".join(f"- {branch.branch_id}: {branch.title} | status: {branch.status} | stop: {branch.stop_reason or 'not stopped'}" for branch in [*state.completed_branches, *state.active_branches, *state.unexplored_branches])
         sections.append("## Branch Decisions\n\n" + (branch_lines or "- No branch decisions recorded."))
         critic_lines = "\n".join(f"- {review.review_id}: issues: {'; '.join(review.critical_issues)} | confidence reduction: {review.confidence_reduction}" for review in state.critic_reviews)
         sections.append("## Critic Review\n\n" + (critic_lines or "- No critic review recorded."))
         synthesis_lines = "\n".join(f"- {synthesis.synthesis_id}: direct: {synthesis.direct_evidence_summary} indirect: {synthesis.indirect_evidence_summary}" for synthesis in state.syntheses)
         sections.append("## Evidence Synthesis\n\n" + (synthesis_lines or "- No synthesis recorded."))
+        event_lines = "\n".join(
+            f"- {event.timestamp.date().isoformat()} | {event.agent} | {event.action} | {event.output_summary}"
+            for event in state.event_log
+        )
+        sections.append("## Action Log\n\n" + (event_lines or "- No action log entries recorded."))
     if state.show_limitations:
         if state.mode == ResearchMode.MARKET_RESEARCH:
             sections.append("## Limitations\n\n- This is a first-pass market research synthesis, not a validated go-to-market decision.\n- Mock/internal market-source categories do not replace real customer interviews, competitor screenshots, pricing pages, conversion data, or beta usage metrics.\n- Willingness-to-pay and activation evidence must be tested with actual target users before treating the product as sale-ready.\n- This is research organization support, not a launch approval.")
         else:
             sections.append("## Limitations\n\n- This is a first-pass research synthesis, not a full systematic review.\n- PubMed abstracts can omit important methods, limitations, conflicts of interest, and negative findings from the full text.\n- ClinicalTrials.gov registry data can describe planned or completed studies, but does not by itself establish effectiveness or causality.\n- This is research organization support, not diagnosis or treatment advice.")
+    unknown_lines = "\n".join(f"- {item}" for item in sorted(set(state.unknowns))) or "- No unknowns recorded."
+    inaccessible_lines = "\n".join(f"- {item.get('source_id', 'UNKNOWN')}: {item.get('reason', 'UNKNOWN')}" for item in state.inaccessible_sources) or "- No inaccessible sources recorded."
+    sections.append("## Unknowns\n\n" + unknown_lines)
+    sections.append("## Inaccessible Evidence\n\n" + inaccessible_lines)
     if state.show_technical_details:
         stopping_lines = [state.stopping_reason or "UNKNOWN", "", *[f"- {item}" for item in state.stopping_evidence]]
         if state.remaining_uncertainty:
@@ -633,9 +950,18 @@ def generate_final_report(state: ResearchState) -> str:
         if state.recommended_future_work:
             stopping_lines.extend(["", "Recommended future work:", *[f"- {item}" for item in state.recommended_future_work]])
         sections.append("## Why Research Stopped\n\n" + "\n".join(stopping_lines))
+        self_check_lines = "\n".join(f"- {key}: {value}" for key, value in state.self_check.items())
+        sections.append("## Research Self-Check\n\n" + (self_check_lines or "- Self-check not generated."))
+    next_step_lines = "\n".join(f"- {item}" for item in state.recommended_future_work) or "- No recommended next research steps recorded."
+    unexplored_lines = "\n".join(f"- {branch.branch_id}: {branch.title} | expected information gain: {branch.expected_information_gain}" for branch in state.unexplored_branches) or "- No unexplored branches remain in the current state."
+    sections.append("## Unexplored Research Branches\n\n" + unexplored_lines)
+    sections.append("## Recommended Next Research Steps\n\n" + next_step_lines)
     if state.show_references:
         reference_lines = "\n".join(f"- {study.study_id}: {study.citation} ({study.source_id})" for study in state.included_studies)
         sections.append("## References\n\n" + reference_lines)
+    if profile:
+        sections.append("## Open Questions\n\n" + autoimmune_open_questions(state))
+        sections.append("## Hypotheses To Test Next\n\n" + autoimmune_hypothesis_lines(state))
     return "\n\n".join(sections).strip() + "\n"
 
 

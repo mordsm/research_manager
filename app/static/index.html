@@ -15,6 +15,8 @@
     button:disabled { opacity: .65; cursor: wait; }
     .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-top: 14px; }
     .check { display: inline-flex; gap: 8px; align-items: center; font-weight: 400; margin: 0; }
+    .details { margin-top: 12px; padding-top: 10px; border-top: 1px solid #d7dde3; }
+    .details-title { margin: 0 0 8px; font-size: 14px; font-weight: 700; color: #52606d; }
     pre { white-space: pre-wrap; background: white; border: 1px solid #d7dde3; border-radius: 6px; padding: 16px; overflow: auto; }
     .meta { color: #52606d; font-size: 14px; }
     .error { color: #b42318; font-weight: 700; }
@@ -29,9 +31,20 @@
       <select id="mode">
         <option value="EVIDENCE_REVIEW">Evidence review</option>
         <option value="IDEA_EXPLORATION">Idea exploration</option>
+        <option value="AUTOIMMUNE_COURSE">Autoimmune course, non-drug</option>
       </select>
       <label class="check"><input id="live" type="checkbox" checked /> Live PubMed / ClinicalTrials search</label>
       <button id="run">Run research</button>
+    </div>
+    <div class="details">
+      <p class="details-title">Show details</p>
+      <div class="row">
+        <label class="check"><input id="show-search-sources" type="checkbox" /> Search sources</label>
+        <label class="check"><input id="show-complementary" type="checkbox" /> Complementary medicine domains</label>
+        <label class="check"><input id="show-limitations" type="checkbox" /> Limitations</label>
+        <label class="check"><input id="show-references" type="checkbox" /> References</label>
+        <label class="check"><input id="show-technical" type="checkbox" /> Technical details</label>
+      </div>
     </div>
     <p id="status" class="meta"></p>
     <pre id="report">Report will appear here.</pre>
@@ -40,6 +53,41 @@
     const run = document.getElementById('run');
     const statusEl = document.getElementById('status');
     const report = document.getElementById('report');
+    const detailControls = [
+      ['show-technical', 'Research Method'],
+      ['show-search-sources', 'Search Sources'],
+      ['show-complementary', 'Complementary Medicine Domains'],
+      ['show-limitations', 'Limitations'],
+      ['show-references', 'References'],
+      ['show-technical', 'Key Claims'],
+    ];
+
+    function removeSection(markdown, heading) {
+      const pattern = new RegExp(`\\n## ${heading}\\n[\\s\\S]*?(?=\\n## |$)`, 'g');
+      return markdown.replace(pattern, '');
+    }
+
+    function visibleReport(markdown) {
+      return detailControls.reduce((text, [id, heading]) => {
+        return document.getElementById(id).checked ? text : removeSection(text, heading);
+      }, markdown).trim();
+    }
+
+    detailControls.forEach(([id]) => {
+      document.getElementById(id).addEventListener('change', () => {
+        if (report.dataset.fullReport) report.textContent = visibleReport(report.dataset.fullReport);
+      });
+    });
+
+    const defaultQuestion = document.getElementById('question').value;
+    const autoimmuneQuestion = "Is there human evidence that a non-pharmacological intervention meaningfully and durably changes the course of Sjögren's disease?";
+    document.getElementById('mode').addEventListener('change', (event) => {
+      const question = document.getElementById('question');
+      if (event.target.value === 'AUTOIMMUNE_COURSE' && (question.value === defaultQuestion || question.value.trim() === '')) {
+        question.value = autoimmuneQuestion;
+      }
+    });
+
     run.addEventListener('click', async () => {
       run.disabled = true;
       statusEl.textContent = 'Running research...';
@@ -51,13 +99,19 @@
           body: JSON.stringify({
             question: document.getElementById('question').value,
             mode: document.getElementById('mode').value,
-            live_search: document.getElementById('live').checked
+            live_search: document.getElementById('live').checked,
+            show_search_sources: document.getElementById('show-search-sources').checked,
+            show_complementary_domains: document.getElementById('show-complementary').checked,
+            show_limitations: document.getElementById('show-limitations').checked,
+            show_references: document.getElementById('show-references').checked,
+            show_technical_details: document.getElementById('show-technical').checked
           })
         });
         if (!response.ok) throw new Error(await response.text());
         const data = await response.json();
         statusEl.textContent = `Research ID: ${data.research_id} | sources: ${data.included_studies.length}`;
-        report.textContent = data.final_report || JSON.stringify(data, null, 2);
+        report.dataset.fullReport = data.final_report || JSON.stringify(data, null, 2);
+        report.textContent = visibleReport(report.dataset.fullReport);
       } catch (error) {
         statusEl.textContent = 'Failed';
         report.className = 'error';

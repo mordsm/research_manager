@@ -21,6 +21,20 @@ MEDICAL_RESEARCH_SOURCES = [
         evidence_focus="papers, reviews, meta-analyses, clinical study publications",
     ),
     MedicalResearchSource(
+        source_id="europe_pmc",
+        name="Europe PMC",
+        purpose="European life-science literature, including open full text when available.",
+        search_url="https://europepmc.org/",
+        evidence_focus="published papers, open full text, PMID and DOI cross-checks",
+    ),
+    MedicalResearchSource(
+        source_id="cochrane_library",
+        name="Cochrane Library",
+        purpose="Systematic reviews of health interventions.",
+        search_url="https://www.cochranelibrary.com/",
+        evidence_focus="systematic reviews; no open search API is configured, so a manual search URL is recorded",
+    ),
+    MedicalResearchSource(
         source_id="clinicaltrials",
         name="ClinicalTrials.gov",
         purpose="Registered clinical studies and trial protocols.",

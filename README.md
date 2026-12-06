@@ -55,9 +55,11 @@ uv run uvicorn app.main:app --reload --port 8020
 uv run pytest
 ```
 
+## Lessons Learned
 
-
-
-
-
-
+- The answer must directly address every explicit user intent in the question. If the user asks about causes, outside triggers, and inflammation control, the report must answer all three separately.
+- The default `Simple Answer` should be plain and decisive enough for a non-scientific reader, while still saying what is uncertain.
+- `What The Sources Say` should not paste abstract fragments. It should explain in simple language whether each source is actually useful for the question, or whether it is only background, treatment-related, a case report, or a trial registry entry.
+- Do not treat every retrieved source as equally relevant. Call out when a source does not really answer the user's specific question.
+- If the question asks about stopping inflammation as a strategy, distinguish symptom/damage control from curing the underlying autoimmune tendency.
+- If the question asks about outside triggers, discuss plausible trigger categories such as infections, environmental exposures, smoking/pollution, diet/lifestyle, stress, and hormones, and state clearly when causality is not proven.

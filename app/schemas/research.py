@@ -51,6 +51,7 @@ class ResearchMode(StrEnum):
     EVIDENCE_REVIEW = "EVIDENCE_REVIEW"
     IDEA_EXPLORATION = "IDEA_EXPLORATION"
     MARKET_RESEARCH = "MARKET_RESEARCH"
+    AUTOIMMUNE_COURSE = "AUTOIMMUNE_COURSE"
 
 
 class BranchStatus(StrEnum):
@@ -146,6 +147,16 @@ class StudyRecord(BaseModel):
     evidence_weight: EvidenceStrength = EvidenceStrength.LOW
     fulltext_available: bool = False
     citation_verified: bool = False
+    disease: str = "UNKNOWN"
+    outcome_class: str = "UNKNOWN"
+    follow_up: str = "UNKNOWN"
+    concomitant_treatment: str = "UNKNOWN"
+    adverse_events: str = "UNKNOWN"
+    verified_url: str = "UNKNOWN"
+    source_identifier: str = "UNKNOWN"
+    evidence_basis: str = "UNKNOWN"
+    intervention_form: str = "UNKNOWN"
+    transfer_note: str = ""
 
 
 class EvidenceClaim(BaseModel):
@@ -207,6 +218,20 @@ class EvidenceSynthesis(BaseModel):
     research_gaps: list[str] = Field(default_factory=list)
 
 
+class ResearchEvent(BaseModel):
+    event_id: str = Field(default_factory=lambda: new_id("event"))
+    timestamp: datetime = Field(default_factory=now_utc)
+    agent: str
+    action: str
+    input_summary: str = "UNKNOWN"
+    output_summary: str = "UNKNOWN"
+    tool_used: str = "NONE"
+    cost: float = 0.0
+    duration: str = "UNKNOWN"
+    confidence_change: str = "UNKNOWN"
+    branch_id: str | None = None
+
+
 class ResearchState(BaseModel):
     research_id: str = Field(default_factory=lambda: new_id("research"))
     original_user_request: str
@@ -252,6 +277,8 @@ class ResearchState(BaseModel):
     stopping_evidence: list[str] = Field(default_factory=list)
     remaining_uncertainty: list[str] = Field(default_factory=list)
     recommended_future_work: list[str] = Field(default_factory=list)
+    event_log: list[ResearchEvent] = Field(default_factory=list)
+    self_check: dict[str, str] = Field(default_factory=dict)
     specialist_agent_proposals: list[dict[str, Any]] = Field(default_factory=list)
     supervisor_decision: SupervisorDecision | None = None
     final_report: str | None = None

@@ -205,3 +205,33 @@ def test_branch_critic_synthesis_and_stopping_metadata_are_recorded():
     assert result.recommended_future_work
     assert len(result.recommended_future_work) <= 3
     assert all("targeted tests" in item for item in result.recommended_future_work)
+
+
+def test_event_log_records_workflow_actions_for_reproducibility():
+    state = ResearchState(original_user_request="Can X cause Y?")
+
+    result = run_research_graph(state)
+
+    actions = [event.action for event in result.event_log]
+    assert "PLAN_RESEARCH" in actions
+    assert "EXECUTE_SEARCH" in actions
+    assert "ANALYZE_EVIDENCE" in actions
+    assert "CRITIQUE" in actions
+    assert "SYNTHESIZE" in actions
+    assert "STOP_RESEARCH" in actions
+    assert result.self_check["strongest_supporting_evidence"] != "INSUFFICIENT"
+
+
+def test_default_report_includes_definition_of_done_sections():
+    state = ResearchState(original_user_request="Can X cause Y?")
+
+    result = run_research_graph(state)
+
+    assert result.final_report is not None
+    assert "## Direct Evidence" in result.final_report
+    assert "## Indirect Evidence" in result.final_report
+    assert "## Major Claims" in result.final_report
+    assert "## Unknowns" in result.final_report
+    assert "## Inaccessible Evidence" in result.final_report
+    assert "## Unexplored Research Branches" in result.final_report
+    assert "## Recommended Next Research Steps" in result.final_report
